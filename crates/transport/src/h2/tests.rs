@@ -465,6 +465,40 @@ async fn post_full_body_goes_out_with_headers_in_one_write() {
 }
 
 #[tokio::test]
+async fn known_body_lengths_are_sent_as_content_length() {
+    let mut own = post("/own", full_body(3));
+    own.headers_mut().insert(
+        http::header::CONTENT_LENGTH,
+        http::HeaderValue::from_static("3"),
+    );
+    let cases = [
+        ("post with a body", post("/up", full_body(5)), Some("5")),
+        ("empty post", post("/up", Body::empty()), Some("0")),
+        ("empty get", get("/x"), None),
+        ("caller's own value", own, Some("3")),
+    ];
+    for (case, req, expected) in cases {
+        let (h, mut peer) = connect(H2Config::default(), &[]).await;
+        let fut = h.send(h.try_reserve().unwrap(), req);
+        let server = async {
+            let (id, end, f) = peer.request().await;
+            let lengths: Vec<_> = f
+                .iter()
+                .filter(|(name, _)| name == "content-length")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(lengths, Vec::from_iter(expected), "{case}");
+            if !end {
+                data_frames(&mut peer, 1).await;
+            }
+            peer.respond(id, b"").await;
+        };
+        let (resp, ()) = tokio::join!(fut, server);
+        resp.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn small_post_payload_is_coalesced_into_arena() {
     let (h, mut peer) = connect(H2Config::default(), &[]).await;
     let before = peer.log.lock().unwrap().len();
