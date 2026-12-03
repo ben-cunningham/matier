@@ -267,7 +267,8 @@ impl H2Handle {
     ///
     /// Dropping the future before completion cancels the request (RST_STREAM(CANCEL) if it was sent).
     pub fn send(&self, slot: StreamSlot, req: http::Request<Body>) -> ResponseFuture {
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        announce_content_length(&mut parts, &body);
         let streaming = matches!(body, Body::Stream(_));
         let threshold = self.shared.stream_threshold;
         let shared = Arc::new(StreamShared::new(
@@ -326,6 +327,26 @@ impl H2Handle {
             }
         }
     }
+}
+
+/// Announces a request body of known length with `content-length`, as Matier's HTTP/1.1 encoder and
+/// hyper's HTTP/2 client do: the exact length for a non-empty body, `0` for an empty body only on POST,
+/// PUT and PATCH, and nothing for streams or CONNECT. HTTP/2 frames the body without it, but
+/// intermediaries may rely on it. A `content-length` the caller set is kept.
+fn announce_content_length(parts: &mut http::request::Parts, body: &Body) {
+    use http::{Method, header::CONTENT_LENGTH};
+
+    if parts.method == Method::CONNECT || parts.headers.contains_key(CONTENT_LENGTH) {
+        return;
+    }
+    let len = match body.size_hint() {
+        Some(0) if !matches!(parts.method, Method::POST | Method::PUT | Method::PATCH) => return,
+        Some(len) => len,
+        None => return,
+    };
+    parts
+        .headers
+        .insert(CONTENT_LENGTH, http::HeaderValue::from(len));
 }
 
 /// Future for the response head of one request. Small by design (two pointers).
