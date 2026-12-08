@@ -30,10 +30,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::Either;
+pub use matier_core::buf::OpaqueMemory;
 pub use matier_core::{
-    Body, BodySender, BodyTimeout, BytesView, ConnectionInfo, Error, ErrorKind, NoopObserver,
-    Observer, OriginKey, Priority, Protocol, Recovery, ResponseTimeout, Result, ScaleReason,
-    Scheme, Service, UriTemplate,
+    Body, BodySender, BodyTimeout, BytesView, ConnMemory, ConnectionInfo, Error, ErrorKind,
+    NoopObserver, Observer, OriginKey, Priority, Protocol, Recovery, ResponseTimeout, Result,
+    ScaleReason, Scheme, Service, UriTemplate,
 };
 pub use matier_pool::{OriginStats, Pool, PoolConfig};
 pub use matier_transport::h1::H1Config;
@@ -283,6 +284,15 @@ impl ClientBuilder {
         self
     }
 
+    /// Forget an origin, closing all of its connections, once it has had no request for this long (default
+    /// `None`: origins are kept for the client's lifetime). Set it on clients that reach many origins, such as
+    /// one per tenant. See [`PoolConfig::origin_idle_timeout`].
+    #[must_use]
+    pub fn pool_origin_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.pool.origin_idle_timeout = timeout;
+        self
+    }
+
     // ---- timeouts ----------------------------------------------------------------------------------------------
 
     /// Time allowed for the response head, HTTP/1.1 and HTTP/2 (default 30 s; `None` disables). A
@@ -412,6 +422,23 @@ impl ClientBuilder {
     #[must_use]
     pub fn http2_fifo_send(mut self, on: bool) -> Self {
         self.h2.fifo_send = on;
+        self
+    }
+
+    // ---- memory ------------------------------------------------------------------------------------------------
+
+    /// Reserve every connection's read buffers from `memory`, typically the `GlobalPool` the application
+    /// already shares (default: one pool per thread). Response bodies are slices of these buffers.
+    ///
+    /// Pools keep the most they ever had reserved at once. With per-thread pools a process keeps the sum of
+    /// every thread's peak, which grows with uptime as bursts land on different threads; one shared pool keeps
+    /// a single peak and reuses the memory for the application's other byte sequences. See [`ConnMemory`].
+    /// Sets both [`H1Config::memory`] and [`H2Config::memory`].
+    #[must_use]
+    pub fn memory(mut self, memory: impl Into<OpaqueMemory>) -> Self {
+        let memory = ConnMemory::shared(memory);
+        self.h1.memory = memory.clone();
+        self.h2.memory = memory;
         self
     }
 

@@ -3,7 +3,7 @@
 
 use std::io::IoSlice;
 
-pub use bytesbuf::mem::{GlobalPool, Memory};
+pub use bytesbuf::mem::{GlobalPool, Memory, MemoryShared, OpaqueMemory};
 pub use bytesbuf::{BytesBuf, BytesView};
 
 /// Body chunk type everywhere.
@@ -14,8 +14,49 @@ thread_local! {
     static POOL: GlobalPool = GlobalPool::new();
 }
 
-/// Per-thread pooled memory (1/4/16/64 KiB blocks). Returns a clone of this thread's `GlobalPool`
-/// (a cheap shared handle). A connection should grab one at creation and keep it.
+/// Memory a client's connections reserve their read buffers from.
+///
+/// A pool never hands memory back to the allocator: it keeps the most it ever had reserved at once for as
+/// long as it lives. By default ([`ConnMemory::per_thread`]) every thread reserves from its own pool, so
+/// reservations stay local to the thread, but a process keeps the sum of every thread's peak, and that sum
+/// grows with uptime as bursts land on different threads. [`ConnMemory::shared`] makes every connection
+/// reserve from one provider instead, normally the application's own `GlobalPool`, so buffers are reused
+/// across connections, threads and the application's other byte sequences, and the process keeps a single
+/// peak.
+#[derive(Clone, Debug, Default)]
+pub struct ConnMemory(Option<OpaqueMemory>);
+
+impl ConnMemory {
+    /// One pool per thread (the default).
+    #[must_use]
+    pub const fn per_thread() -> Self {
+        Self(None)
+    }
+
+    /// Every connection reserves from `memory` (for example a `GlobalPool` the application shares).
+    #[must_use]
+    pub fn shared(memory: impl Into<OpaqueMemory>) -> Self {
+        Self(Some(memory.into()))
+    }
+
+    /// Whether connections reserve from a supplied provider rather than per-thread pools.
+    #[must_use]
+    pub const fn is_shared(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl Memory for ConnMemory {
+    fn reserve(&self, min_bytes: usize) -> BytesBuf {
+        match &self.0 {
+            Some(memory) => memory.reserve(min_bytes),
+            None => POOL.with(|pool| pool.reserve(min_bytes)),
+        }
+    }
+}
+
+/// This thread's pooled memory (1/4/16/64 KiB blocks), as a clone of its `GlobalPool` (a cheap shared
+/// handle). Connections reserve through their [`ConnMemory`] instead, which uses this pool by default.
 ///
 /// Deviation from the contract: returns the concrete `GlobalPool` rather than `impl Memory`
 /// (it is a strict superset: `Clone`, `Memory`, `MemoryShared`).

@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use futures_util::future::Either;
 use http::header::CONNECTION;
 use http::{HeaderMap, Method};
-use matier_core::buf::{self, GlobalPool};
+use matier_core::buf;
 use matier_core::{
-    Body, BytesBuf, BytesView, ConnectionInfo, Error, ErrorKind, OriginKey, Protocol, Recovery,
-    Result,
+    Body, BytesBuf, BytesView, ConnMemory, ConnectionInfo, Error, ErrorKind, OriginKey, Protocol,
+    Recovery, Result,
 };
 use matier_h1::{
     BodyKind, BodyLength, ChunkedDecoder, EncodeOptions, Limits, ParseStatus, ResponseHead,
@@ -58,6 +58,8 @@ pub struct H1Config {
     /// response). Off by default: use `Incoming::connection_info()`. Layers that only see `http::Response<B>`
     /// (such as the OpenTelemetry metrics layer's `network.protocol.name`) need this on.
     pub connection_info: bool,
+    /// Memory the connection reads responses into (default: per-thread pools). See [`ConnMemory`].
+    pub memory: ConnMemory,
 }
 
 impl Default for H1Config {
@@ -69,6 +71,7 @@ impl Default for H1Config {
             response_head_timeout: Some(Duration::from_secs(30)),
             body_idle_timeout: Some(Duration::from_secs(60)),
             connection_info: false,
+            memory: ConnMemory::default(),
         }
     }
 }
@@ -107,7 +110,6 @@ pub fn is_stale_keepalive(err: &Error) -> bool {
 pub(super) struct Inner {
     pub(super) io: Io,
     pub(super) rbuf: BytesBuf,
-    mem: GlobalPool,
     whead: Vec<u8>,
     id: u64,
     created_at: Instant,
@@ -197,11 +199,11 @@ impl Inner {
     /// Reads more bytes from the socket into the pooled buffer.
     pub(super) fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if self.rbuf.remaining_capacity() < MIN_READ {
-            self.rbuf.reserve(self.read_hint, &self.mem);
+            self.rbuf.reserve(self.read_hint, &self.cfg.memory);
         }
         let mut slice = self.rbuf.first_unfilled_slice();
         if slice.is_empty() {
-            self.rbuf.reserve(self.read_hint, &self.mem);
+            self.rbuf.reserve(self.read_hint, &self.cfg.memory);
             slice = self.rbuf.first_unfilled_slice();
         }
         let cap = slice.len();
@@ -290,7 +292,6 @@ impl H1Conn {
             inner: Box::new(Inner {
                 io,
                 rbuf: BytesBuf::new(),
-                mem: buf::memory(),
                 whead: Vec::with_capacity(512),
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 created_at: now,

@@ -41,6 +41,8 @@ pub enum ScaleReason {
     Expired,
     /// A connection was dialed to replace one past `max_connection_lifetime`.
     Replace,
+    /// The origin had no request for `origin_idle_timeout`: its connections were closed and the pool forgot it.
+    Evicted,
 }
 
 impl ScaleReason {
@@ -55,6 +57,7 @@ impl ScaleReason {
             Self::Underused => "underused",
             Self::Expired => "expired",
             Self::Replace => "replace",
+            Self::Evicted => "evicted",
         }
     }
 }

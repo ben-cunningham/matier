@@ -9,7 +9,7 @@ pub mod observer;
 pub mod origin;
 
 pub use body::{Body, BodySender, BodyStream};
-pub use buf::{BytesBuf, BytesView};
+pub use buf::{BytesBuf, BytesView, ConnMemory};
 pub use error::{Error, ErrorKind, Recovery, Result};
 pub use ext::{BodyTimeout, ConnectionInfo, Priority, ResponseTimeout, UriTemplate};
 pub use layered::Service;

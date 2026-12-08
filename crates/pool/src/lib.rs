@@ -1,8 +1,9 @@
 //! `matier-pool`: per-origin connection pooling for Matier (PLAN §6).
 //!
 //! * **Origin map**: a [`papaya`] lock-free hash map `OriginKey -> Arc<OriginPool>`. Lookups are
-//!   read-mostly (one insert per origin ever), papaya reads take no lock and never write shared
-//!   cache lines beyond the epoch guard, and the lookup is allocation-free (borrowed key, FxHash).
+//!   read-mostly (one insert per origin, and one removal if `origin_idle_timeout` forgets it), papaya reads
+//!   take no lock and never write shared cache lines beyond the epoch guard, and the lookup is
+//!   allocation-free (borrowed key, FxHash).
 //! * **HTTP/1**: LIFO idle stack behind a short `parking_lot::Mutex` (push/pop only, never held
 //!   across an await), a connection count, and a FIFO waiter queue (slab-backed linked list, O(1)
 //!   cancel) with direct handoff of released connections (or of a freed dial slot) to the oldest
@@ -21,6 +22,7 @@ use std::borrow::Borrow;
 use std::future::Future;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::future::Either;
@@ -53,7 +55,8 @@ pub struct PoolConfig {
     /// Requests beyond it go to another connection, which the pool dials if needed.
     pub h2_target_streams_per_conn: usize,
     /// HTTP/2 connections kept per origin: dialed eagerly once the origin is known to speak h2 and never
-    /// scaled below (default 1). Leave it alone: the pool adds connections under load by itself.
+    /// scaled below while the pool keeps the origin (default 1; `origin_idle_timeout` closes them along with
+    /// the origin). Leave it alone: the pool adds connections under load by itself.
     pub h2_min_conns_per_origin: usize,
     /// HTTP/2 autoscaling ceiling per origin (default: `std::thread::available_parallelism()`; one
     /// connection is one actor task, so more connections than cores cannot add parallelism). Autoscaling
@@ -69,6 +72,12 @@ pub struct PoolConfig {
     /// An HTTP/2 connection whose peer advertises `SETTINGS_MAX_CONCURRENT_STREAMS = 0` is retired after
     /// this long (default 10 s). Such a connection never counts as capacity and never triggers scale-up.
     pub h2_zero_capacity_drain: Duration,
+    /// Forget an origin that has had no request for this long: close its connections, including the
+    /// `h2_min_conns_per_origin` ones, and drop its entry, so a client that reaches a new origin per tenant or
+    /// per site does not keep a connection and its tasks for every origin it ever used (default `None`: origins
+    /// are kept for the client's lifetime). The next request to a forgotten origin dials it again. Checked
+    /// every quarter of the timeout (at most every 30 s), so an origin goes up to that much later.
+    pub origin_idle_timeout: Option<Duration>,
 }
 
 impl Default for PoolConfig {
@@ -84,6 +93,7 @@ impl Default for PoolConfig {
             h2_scale: scale::ScaleThresholds::default(),
             checkout_timeout: Some(Duration::from_secs(30)),
             h2_zero_capacity_drain: Duration::from_secs(10),
+            origin_idle_timeout: None,
         }
     }
 }
@@ -94,6 +104,45 @@ pub(crate) struct Shared {
     pub(crate) h1: Arc<H1Config>,
     pub(crate) h2: H2Config,
     pub(crate) obs: Arc<dyn Observer>,
+    /// The pool, for the `origin_idle_timeout` sweeper.
+    pool: std::sync::Weak<PoolInner>,
+    /// The sweeper is running (it stops while the map is empty).
+    sweeping: AtomicBool,
+}
+
+impl Shared {
+    /// Starts the `origin_idle_timeout` sweeper unless the timeout is unset or it is running (then this is one
+    /// relaxed load). Called when an origin is added and when a request takes the slow path, which always
+    /// runs inside the runtime even if the request was built outside it.
+    pub(crate) fn ensure_sweeper(&self) {
+        let Some(timeout) = self.cfg.origin_idle_timeout else {
+            return;
+        };
+        if self.sweeping.load(Ordering::Relaxed) || self.sweeping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.sweeping.store(false, Ordering::Release);
+            return;
+        };
+        let me = self.pool.clone();
+        let tick = sweep_tick(timeout);
+        drop(rt.spawn(async move {
+            loop {
+                tokio::time::sleep(tick).await;
+                let Some(pool) = me.upgrade() else { return };
+                if !pool.sweep(timeout) {
+                    pool.shared.sweeping.store(false, Ordering::Release);
+                    // An origin may have been added between the sweep and the store.
+                    if pool.map.pin().is_empty()
+                        || pool.shared.sweeping.swap(true, Ordering::AcqRel)
+                    {
+                        return;
+                    }
+                }
+            }
+        }));
+    }
 }
 
 /// Snapshot of one origin's pool, for diagnostics and tests.
@@ -166,6 +215,13 @@ struct PoolInner {
     shared: Arc<Shared>,
 }
 
+/// Longest wait between two `origin_idle_timeout` sweeps.
+const SWEEP_TICK_MAX: Duration = Duration::from_secs(30);
+
+fn sweep_tick(origin_idle_timeout: Duration) -> Duration {
+    (origin_idle_timeout / 4).clamp(scale::REAP_TICK_MIN, SWEEP_TICK_MAX)
+}
+
 type MapGuard<'g> = papaya::HashMapRef<
     'g,
     Key,
@@ -204,8 +260,51 @@ impl PoolInner {
             return Ok(Arc::clone(p));
         }
         let created = OriginPool::new(key.0.clone(), Arc::clone(&self.shared));
-        let p = map.get_or_insert(key, created);
-        Ok(Arc::clone(p))
+        let p = Arc::clone(map.get_or_insert(key, Arc::clone(&created)));
+        drop(map);
+        if Arc::ptr_eq(&p, &created) {
+            self.shared.ensure_sweeper();
+        }
+        Ok(p)
+    }
+
+    /// The existing pool for the origin of `uri`, without creating one.
+    fn existing(&self, uri: &http::Uri) -> Option<Arc<OriginPool>> {
+        let map = self.map.pin();
+        if let Some(p) = self.lookup(&map, uri) {
+            return Some(Arc::clone(p));
+        }
+        let key = Key(OriginKey::from_uri(uri).ok()?);
+        map.get(&key as &dyn KeyParts).map(Arc::clone)
+    }
+
+    /// Forgets the origins without a request for `timeout`. False when no origin is left.
+    fn sweep(&self, timeout: Duration) -> bool {
+        let now = std::time::Instant::now();
+        let map = self.map.pin();
+        let idle: Vec<Arc<OriginPool>> = map
+            .iter()
+            .filter(|(_, op)| op.idle_for(now) >= timeout)
+            .map(|(_, op)| Arc::clone(op))
+            .collect();
+        let mut forgotten = Vec::new();
+        for op in idle {
+            let key = Key(op.key().clone());
+            // Checked again at removal: a request that started meanwhile keeps its origin. Only an origin this
+            // call removed is forgotten (papaya may evaluate the predicate more than once).
+            let removed = map.remove_if(&key, |_, v| {
+                Arc::ptr_eq(v, &op) && op.idle_for(now) >= timeout
+            });
+            if matches!(removed, Ok(Some(_))) {
+                forgotten.push(op);
+            }
+        }
+        let left = !map.is_empty();
+        drop(map);
+        for op in forgotten {
+            op.forget();
+        }
+        left
     }
 }
 
@@ -232,7 +331,7 @@ impl Pool {
         obs: Arc<dyn Observer>,
     ) -> Self {
         Self {
-            inner: Arc::new(PoolInner {
+            inner: Arc::new_cyclic(|pool| PoolInner {
                 map: papaya::HashMap::with_hasher(BuildHasherDefault::default()),
                 shared: Arc::new(Shared {
                     cfg,
@@ -240,6 +339,8 @@ impl Pool {
                     h1: Arc::new(h1),
                     h2,
                     obs,
+                    pool: pool.clone(),
+                    sweeping: AtomicBool::new(false),
                 }),
             }),
         }
@@ -285,11 +386,17 @@ impl Pool {
         }
     }
 
-    /// Diagnostics for the origin of `uri`.
+    /// Diagnostics for the origin of `uri`: `None` when the pool has no entry for it (never used, or
+    /// forgotten after `origin_idle_timeout`). Never creates one.
     #[must_use]
     pub fn stats(&self, uri: &http::Uri) -> Option<OriginStats> {
-        let p = self.inner.origin_pool(uri).ok()?;
-        Some(p.stats())
+        self.inner.existing(uri).map(|p| p.stats())
+    }
+
+    /// Origins the pool currently keeps an entry (and possibly connections) for.
+    #[must_use]
+    pub fn origin_count(&self) -> usize {
+        self.inner.map.len()
     }
 }
 
