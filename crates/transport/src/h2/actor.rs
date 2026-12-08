@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use http::HeaderMap;
 use matier_core::{
-    BytesBuf, BytesView, ConnectionInfo, Error, ErrorKind, Observer, OriginKey, Protocol, Recovery,
-    Result,
+    BytesBuf, BytesView, ConnMemory, ConnectionInfo, Error, ErrorKind, Observer, OriginKey,
+    Protocol, Recovery, Result,
 };
 use matier_h2::flow::{RecvWindow, StreamSendWindow, Window, WindowUpdatePolicy};
 use matier_h2::frame::{self, Frame, FrameHeader, flags, kind};
@@ -137,15 +137,18 @@ pub(crate) struct Reader {
     /// Copy target for non-DATA frames that straddle two pooled blocks (small: <= MAX_FRAME_SIZE, control
     /// and header frames only). DATA frames never go through it: they are sliced as multi-span views.
     scratch: Vec<u8>,
+    /// Where read blocks are reserved from (`H2Config::memory`).
+    mem: ConnMemory,
 }
 
 impl Reader {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(mem: ConnMemory) -> Self {
         Self {
             rbuf: BytesBuf::new(),
             cur: BytesView::new(),
             skip: 0,
             scratch: Vec::new(),
+            mem,
         }
     }
 
@@ -233,8 +236,7 @@ impl Reader {
         if self.rbuf.first_unfilled_slice().len() < MIN_READ_TAIL {
             let rest = self.rbuf.consume_all();
             self.rbuf = BytesBuf::from(rest);
-            let mem = matier_core::buf::memory();
-            self.rbuf.reserve(READ_BLOCK, &mem);
+            self.rbuf.reserve(READ_BLOCK, &self.mem);
         }
         let n = {
             let dst = self.rbuf.first_unfilled_slice();
@@ -2207,7 +2209,7 @@ where
         frame::encode_window_update(&mut out, 0, conn_inc);
     }
     let deadline = cfg.handshake_timeout;
-    let mut rd = Reader::new();
+    let mut rd = Reader::new(cfg.memory.clone());
     let hs = async {
         io.write_all(&out).await.map_err(hs_err)?;
         io.flush().await.map_err(hs_err)?;

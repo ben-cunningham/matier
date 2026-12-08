@@ -90,6 +90,8 @@ struct H2Pool {
     reaper_running: AtomicBool,
     fail_gen: AtomicU64,
     fail: Mutex<Option<(ErrorKind, String)>>,
+    /// Streams opened on connections that have left the snapshot, so the activity count never goes down.
+    retired_streams: AtomicU64,
 }
 
 pub(crate) struct OriginPool {
@@ -103,6 +105,14 @@ pub(crate) struct OriginPool {
     h1: Mutex<H1State>,
     discover: tokio::sync::Mutex<()>,
     h2: H2Pool,
+    /// Requests that took the slow path or an idle HTTP/1 connection. With the HTTP/2 streams opened (see
+    /// [`OriginPool::idle_for`]) it tells the sweeper whether the origin was used since its last look, without
+    /// a write on the HTTP/2 hot path.
+    checkouts: AtomicU64,
+    /// Sweeper bookkeeping: the activity count at its last look and since when it has not changed.
+    quiet: Mutex<(u64, Instant)>,
+    /// Removed from the pool's map: keep no connection open for `h2_min_conns_per_origin`.
+    evicted: AtomicBool,
 }
 
 enum Pick {
@@ -223,7 +233,11 @@ impl OriginPool {
                 reaper_running: AtomicBool::new(false),
                 fail_gen: AtomicU64::new(0),
                 fail: Mutex::new(None),
+                retired_streams: AtomicU64::new(0),
             },
+            checkouts: AtomicU64::new(0),
+            quiet: Mutex::new((u64::MAX, Instant::now())),
+            evicted: AtomicBool::new(false),
         })
     }
 
@@ -241,6 +255,53 @@ impl OriginPool {
             h2_conns: self.h2.handles.load().len(),
             h2_draining: self.h2.draining.load(Ordering::Acquire),
         }
+    }
+
+    /// How long the origin has had no request: nothing in flight or waiting, and no request started since an
+    /// earlier call saw the same activity count. Only the pool's sweeper calls this (one caller at a time); a
+    /// call that sees activity restarts the clock at `now`.
+    pub(crate) fn idle_for(&self, now: Instant) -> Duration {
+        let mut seen = self
+            .checkouts
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.h2.retired_streams.load(Ordering::Relaxed));
+        let mut busy = self.h2.waiting.load(Ordering::Acquire) != 0;
+        for e in self.h2.handles.load().iter() {
+            seen = seen.wrapping_add(u64::from(e.handle.streams_opened()));
+            busy |= e.handle.in_flight() != 0;
+        }
+        {
+            let st = self.h1.lock();
+            busy |= st.total != st.idle.len() || st.waiters.len() != 0;
+        }
+        let mut quiet = self.quiet.lock();
+        if busy || quiet.0 != seen {
+            *quiet = (seen, now);
+            return Duration::ZERO;
+        }
+        now.saturating_duration_since(quiet.1)
+    }
+
+    /// Called once the pool has removed this origin from its map: closes its connections now rather than when
+    /// the last request holding the origin lets go of it. A request still running keeps its connection until it
+    /// finishes; a request that raced the removal is still served, on a connection it dials itself.
+    pub(crate) fn forget(&self) {
+        self.evicted.store(true, Ordering::Release);
+        let retired = self.h2.handles.swap(Arc::new(Vec::new()));
+        let streams: u64 = retired
+            .iter()
+            .map(|e| u64::from(e.handle.streams_opened()))
+            .sum();
+        self.h2
+            .retired_streams
+            .fetch_add(streams, Ordering::Relaxed);
+        drop(retired);
+        self.h2_publish_counts();
+        let idle = std::mem::take(&mut self.h1.lock().idle);
+        drop(idle); // outside the lock: each close calls back into `release_slot`
+        self.shared
+            .obs
+            .pool_scaled(&self.key, 0, ScaleReason::Evicted);
     }
 
     // ---- HTTP/1 --------------------------------------------------------------------------
@@ -271,7 +332,11 @@ impl OriginPool {
     /// Allocation-free checkout when something is immediately available.
     pub(crate) fn try_fast(&self, fresh: bool) -> Option<Lease> {
         match self.proto.load(Ordering::Acquire) {
-            P_H1 if !fresh => self.pop_idle().map(Lease::H1),
+            P_H1 if !fresh => {
+                let conn = self.pop_idle()?;
+                self.checkouts.fetch_add(1, Ordering::Relaxed);
+                Some(Lease::H1(conn))
+            }
             P_H2 => self.h2_pick().map(|(h, s)| Lease::H2(h, s)),
             _ => None,
         }
@@ -310,7 +375,7 @@ impl OriginPool {
 
     /// Returns a connection to the pool: oldest waiter first, else the idle stack.
     fn release_conn(&self, mut conn: H1Conn) {
-        if self.too_old(&conn) {
+        if self.too_old(&conn) || self.evicted.load(Ordering::Acquire) {
             drop(conn); // `closed()` frees the slot, or hands it to a waiter to dial
             return;
         }
@@ -393,6 +458,7 @@ impl OriginPool {
     }
 
     async fn acquire_slow_inner(self: &Arc<Self>, fresh: bool) -> Result<Lease> {
+        self.checkouts.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         let deadline = self.shared.cfg.checkout_timeout.map(|d| started + d);
         let mut waited = false;
@@ -624,6 +690,9 @@ impl OriginPool {
     }
 
     fn h2_ensure_min(self: &Arc<Self>) {
+        if self.evicted.load(Ordering::Acquire) {
+            return;
+        }
         let min = self.h2_min();
         loop {
             let have = self.h2_live() + self.h2.dialing.load(Ordering::Acquire);
@@ -778,12 +847,18 @@ impl OriginPool {
     }
 
     fn h2_remove(&self, id: u64) {
-        self.h2.handles.rcu(|cur| {
+        let before = self.h2.handles.rcu(|cur| {
             cur.iter()
                 .filter(|e| e.id != id)
                 .cloned()
                 .collect::<Vec<_>>()
         });
+        // `rcu` returns the snapshot it replaced, so only the call that removed the entry counts its streams.
+        if let Some(e) = before.iter().find(|e| e.id == id) {
+            self.h2
+                .retired_streams
+                .fetch_add(u64::from(e.handle.streams_opened()), Ordering::Relaxed);
+        }
         self.h2_publish_counts();
     }
 

@@ -160,11 +160,11 @@ let client = matier::Client::builder()
 | Area | Settings (defaults) |
 |---|---|
 | Connections | `connect_timeout` (10 s), `tcp_nodelay` (on), `tcp_keepalive` (60 s), `tcp_send_buffer_size` / `tcp_recv_buffer_size` (OS), `local_address`, `http1_only`, `http2_prior_knowledge` |
-| Pool | `pool_idle_timeout` (90 s), `pool_max_idle_per_origin` (256), `http1_max_connections_per_origin` (256), `max_connection_lifetime` (none), `pool_checkout_timeout` (30 s), `http2_connections_per_origin` (1 to the worker count, scaled by load) |
+| Pool | `pool_idle_timeout` (90 s), `pool_max_idle_per_origin` (256), `http1_max_connections_per_origin` (256), `max_connection_lifetime` (none), `pool_checkout_timeout` (30 s), `http2_connections_per_origin` (1 to the worker count, scaled by load), `pool_origin_idle_timeout` (none: origins are kept) |
 | Timeouts | `response_head_timeout` (30 s), `body_idle_timeout` (60 s) |
 | HTTP/1.1 | `http1_max_response_head_size` (64 KiB), `http1_max_buf_size` (64 KiB), `http1_title_case_headers`, `http1_allow_obsolete_multiline_headers_in_responses` |
 | HTTP/2 | `http2_max_frame_size` (256 KiB), `http2_initial_stream_window_size` (4 MiB), `http2_initial_connection_window_size` (16 MiB), `http2_max_header_list_size` (64 KiB), `http2_keep_alive_interval` (30 s) / `_timeout` (20 s), `http2_max_streams_per_connection` (128), `http2_request_coalescing` (on), `http2_fifo_send` (off) |
-| Other | `tls`, `observer`, `connection_info` |
+| Other | `tls`, `observer`, `connection_info`, `memory` (per-thread pools; pass the application's shared `GlobalPool`) |
 
 HTTPS uses the operating system's trust store by default. Per-request options go in the request's
 extensions: `ResponseTimeout`, `BodyTimeout`, `Priority` (RFC 9218) and `UriTemplate` (a low-cardinality route

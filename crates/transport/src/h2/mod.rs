@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use matier_core::{Body, BytesView, Error, ErrorKind, Observer, OriginKey, Result};
+use matier_core::{Body, BytesView, ConnMemory, Error, ErrorKind, Observer, OriginKey, Result};
 
 pub use self::load::LoadSnapshot;
 use self::shared::{
@@ -89,6 +89,9 @@ pub struct H2Config {
     /// wait for as long as the head body keeps getting credit, so leave it off for mixed upload sizes or
     /// long streaming bodies. Default `false`.
     pub fifo_send: bool,
+    /// Memory the connection reads frames into (default: per-thread pools). Response bodies are slices of
+    /// these buffers. See [`ConnMemory`].
+    pub memory: ConnMemory,
 }
 
 impl Default for H2Config {
@@ -109,6 +112,7 @@ impl Default for H2Config {
             coalesce_max_hold: Duration::from_micros(200),
             connection_info: false,
             fifo_send: false,
+            memory: ConnMemory::default(),
         }
     }
 }

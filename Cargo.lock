@@ -1654,6 +1654,7 @@ dependencies = [
  "parking_lot",
  "rustc-hash",
  "slab",
+ "thread_aware",
  "tokio",
 ]
 
