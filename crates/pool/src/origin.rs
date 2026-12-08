@@ -880,6 +880,9 @@ impl OriginPool {
     // ---- scale-down --------------------------------------------------------------------------
 
     fn h2_ensure_reaper(self: &Arc<Self>) {
+        // Pairs with the fence in the reaper's exit: the caller published a connection, so either this swap sees
+        // the reaper's `false` and starts a new one, or the exiting reaper sees the connection and stays.
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.h2.reaper_running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -897,8 +900,10 @@ impl OriginPool {
                 let Some(op) = me.upgrade() else { return };
                 if !op.h2_reap(&mut st) {
                     op.h2.reaper_running.store(false, Ordering::Release);
-                    // A connection may have been installed between the check and the store.
-                    if op.h2.live.load(Ordering::Acquire) > 0
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    // A connection may have been installed between the check and the store. Read the snapshot
+                    // itself: the `live` mirror can be overwritten by a concurrent, older count.
+                    if !op.h2.handles.load().is_empty()
                         && !op.h2.reaper_running.swap(true, Ordering::AcqRel)
                     {
                         continue;
