@@ -104,6 +104,45 @@ pub(crate) struct Shared {
     pub(crate) h1: Arc<H1Config>,
     pub(crate) h2: H2Config,
     pub(crate) obs: Arc<dyn Observer>,
+    /// The pool, for the `origin_idle_timeout` sweeper.
+    pool: std::sync::Weak<PoolInner>,
+    /// The sweeper is running (it stops while the map is empty).
+    sweeping: AtomicBool,
+}
+
+impl Shared {
+    /// Starts the `origin_idle_timeout` sweeper unless the timeout is unset or it is running (then this is one
+    /// relaxed load). Called when an origin is added and when a request takes the slow path, which always
+    /// runs inside the runtime even if the request was built outside it.
+    pub(crate) fn ensure_sweeper(&self) {
+        let Some(timeout) = self.cfg.origin_idle_timeout else {
+            return;
+        };
+        if self.sweeping.load(Ordering::Relaxed) || self.sweeping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.sweeping.store(false, Ordering::Release);
+            return;
+        };
+        let me = self.pool.clone();
+        let tick = sweep_tick(timeout);
+        drop(rt.spawn(async move {
+            loop {
+                tokio::time::sleep(tick).await;
+                let Some(pool) = me.upgrade() else { return };
+                if !pool.sweep(timeout) {
+                    pool.shared.sweeping.store(false, Ordering::Release);
+                    // An origin may have been added between the sweep and the store.
+                    if pool.map.pin().is_empty()
+                        || pool.shared.sweeping.swap(true, Ordering::AcqRel)
+                    {
+                        return;
+                    }
+                }
+            }
+        }));
+    }
 }
 
 /// Snapshot of one origin's pool, for diagnostics and tests.
@@ -174,8 +213,6 @@ impl Eq for Key {}
 struct PoolInner {
     map: papaya::HashMap<Key, Arc<OriginPool>, BuildHasherDefault<FxHasher>>,
     shared: Arc<Shared>,
-    /// The `origin_idle_timeout` sweeper is running (it stops while the map is empty).
-    sweeping: AtomicBool,
 }
 
 /// Longest wait between two `origin_idle_timeout` sweeps.
@@ -212,7 +249,7 @@ impl PoolInner {
         map.get(&probe as &dyn KeyParts)
     }
 
-    fn origin_pool(self: &Arc<Self>, uri: &http::Uri) -> Result<Arc<OriginPool>> {
+    fn origin_pool(&self, uri: &http::Uri) -> Result<Arc<OriginPool>> {
         let map = self.map.pin();
         // Fast path: no allocation. Falls back to the full (allocating) parse for anything unusual.
         if let Some(p) = self.lookup(&map, uri) {
@@ -226,7 +263,7 @@ impl PoolInner {
         let p = Arc::clone(map.get_or_insert(key, Arc::clone(&created)));
         drop(map);
         if Arc::ptr_eq(&p, &created) {
-            self.ensure_sweeper();
+            self.shared.ensure_sweeper();
         }
         Ok(p)
     }
@@ -241,48 +278,27 @@ impl PoolInner {
         map.get(&key as &dyn KeyParts).map(Arc::clone)
     }
 
-    /// Starts the `origin_idle_timeout` sweeper unless it is running or the timeout is unset.
-    fn ensure_sweeper(self: &Arc<Self>) {
-        let Some(timeout) = self.shared.cfg.origin_idle_timeout else {
-            return;
-        };
-        if self.sweeping.load(Ordering::Acquire) || self.sweeping.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        // Outside a runtime the next new origin starts it.
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            self.sweeping.store(false, Ordering::Release);
-            return;
-        };
-        let me = Arc::downgrade(self);
-        let tick = sweep_tick(timeout);
-        drop(rt.spawn(async move {
-            loop {
-                tokio::time::sleep(tick).await;
-                let Some(pool) = me.upgrade() else { return };
-                if !pool.sweep(timeout) {
-                    pool.sweeping.store(false, Ordering::Release);
-                    // An origin may have been added between the sweep and the store.
-                    if pool.map.pin().is_empty() || pool.sweeping.swap(true, Ordering::AcqRel) {
-                        return;
-                    }
-                }
-            }
-        }));
-    }
-
     /// Forgets the origins without a request for `timeout`. False when no origin is left.
     fn sweep(&self, timeout: Duration) -> bool {
         let now = std::time::Instant::now();
-        let mut forgotten = Vec::new();
         let map = self.map.pin();
-        map.retain(|_, op| {
-            if op.idle_for(now) < timeout {
-                return true;
+        let idle: Vec<Arc<OriginPool>> = map
+            .iter()
+            .filter(|(_, op)| op.idle_for(now) >= timeout)
+            .map(|(_, op)| Arc::clone(op))
+            .collect();
+        let mut forgotten = Vec::new();
+        for op in idle {
+            let key = Key(op.key().clone());
+            // Checked again at removal: a request that started meanwhile keeps its origin. Only an origin this
+            // call removed is forgotten (papaya may evaluate the predicate more than once).
+            let removed = map.remove_if(&key, |_, v| {
+                Arc::ptr_eq(v, &op) && op.idle_for(now) >= timeout
+            });
+            if matches!(removed, Ok(Some(_))) {
+                forgotten.push(op);
             }
-            forgotten.push(Arc::clone(op));
-            false
-        });
+        }
         let left = !map.is_empty();
         drop(map);
         for op in forgotten {
@@ -315,7 +331,7 @@ impl Pool {
         obs: Arc<dyn Observer>,
     ) -> Self {
         Self {
-            inner: Arc::new(PoolInner {
+            inner: Arc::new_cyclic(|pool| PoolInner {
                 map: papaya::HashMap::with_hasher(BuildHasherDefault::default()),
                 shared: Arc::new(Shared {
                     cfg,
@@ -323,8 +339,9 @@ impl Pool {
                     h1: Arc::new(h1),
                     h2,
                     obs,
+                    pool: pool.clone(),
+                    sweeping: AtomicBool::new(false),
                 }),
-                sweeping: AtomicBool::new(false),
             }),
         }
     }

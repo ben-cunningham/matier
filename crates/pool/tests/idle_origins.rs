@@ -211,6 +211,34 @@ async fn idle_h1_origin_is_forgotten_and_its_idle_connection_closed() {
     assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn origin_is_forgotten_when_its_first_request_was_built_outside_the_runtime() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (port, srv) = rt.block_on(server(true, Duration::ZERO));
+    let u = uri(port);
+    let p = forgetting(
+        true,
+        Duration::from_millis(200),
+        1,
+        Arc::new(Events::default()),
+    );
+
+    // Adds the origin while no runtime is current, so the sweeper cannot start yet.
+    let send = p.send(http::Request::get(u.clone()).body(Body::empty()).unwrap());
+    rt.block_on(async {
+        let resp = send.await.unwrap();
+        let _ = resp.into_body().collect().await.unwrap();
+        wait_for("the idle origin to be forgotten", || {
+            p.stats(&u).is_none() && srv.open.load(Ordering::SeqCst) == 0
+        })
+        .await;
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn origins_are_kept_without_origin_idle_timeout() {
     let (port, srv) = server(true, Duration::ZERO).await;

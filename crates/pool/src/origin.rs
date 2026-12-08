@@ -241,6 +241,10 @@ impl OriginPool {
         })
     }
 
+    pub(crate) fn key(&self) -> &OriginKey {
+        &self.key
+    }
+
     pub(crate) fn stats(&self) -> OriginStats {
         let st = self.h1.lock();
         OriginStats {
@@ -373,9 +377,10 @@ impl OriginPool {
         }
     }
 
-    /// Returns a connection to the pool: oldest waiter first, else the idle stack.
+    /// Returns a connection to the pool: oldest waiter first, else the idle stack (unless the origin was
+    /// forgotten).
     fn release_conn(&self, mut conn: H1Conn) {
-        if self.too_old(&conn) || self.evicted.load(Ordering::Acquire) {
+        if self.too_old(&conn) {
             drop(conn); // `closed()` frees the slot, or hands it to a waiter to dial
             return;
         }
@@ -389,7 +394,10 @@ impl OriginPool {
                     Err(Handoff::Dial) => unreachable!(),
                 }
             }
-            if st.idle.len() < self.shared.cfg.max_idle_per_origin {
+            // Checked under the lock `forget` drains the idle stack with, so no connection is parked after it.
+            if st.idle.len() < self.shared.cfg.max_idle_per_origin
+                && !self.evicted.load(Ordering::Acquire)
+            {
                 let timeout = self.shared.cfg.idle_timeout;
                 let k = st
                     .idle
@@ -459,6 +467,7 @@ impl OriginPool {
 
     async fn acquire_slow_inner(self: &Arc<Self>, fresh: bool) -> Result<Lease> {
         self.checkouts.fetch_add(1, Ordering::Relaxed);
+        self.shared.ensure_sweeper();
         let started = Instant::now();
         let deadline = self.shared.cfg.checkout_timeout.map(|d| started + d);
         let mut waited = false;
@@ -807,6 +816,12 @@ impl OriginPool {
     }
 
     fn install_h2(self: &Arc<Self>, handle: H2Handle, reason: ScaleReason) {
+        // A forgotten origin only takes connections that requests are waiting for; maintenance dials (minimum,
+        // scale-up, lifetime replacement) that finish after `forget` are closed instead.
+        if self.evicted.load(Ordering::Acquire) && self.h2.waiting.load(Ordering::Acquire) == 0 {
+            drop(handle);
+            return;
+        }
         let id = self.h2.next_id.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(H2Entry {
             id,
@@ -908,6 +923,14 @@ impl OriginPool {
         let snap = self.h2.handles.load_full();
         if snap.is_empty() {
             return false;
+        }
+        // Forgotten: close every connection as soon as its requests are done, keeping no minimum. Catches the
+        // ones a racing request or a late dial installed after `forget`.
+        if self.evicted.load(Ordering::Acquire) {
+            for e in snap.iter().filter(|e| e.handle.in_flight() == 0) {
+                self.h2_remove(e.id);
+            }
+            return !self.h2.handles.load().is_empty();
         }
         let now = Instant::now();
         let min = self.h2_min().max(1);
