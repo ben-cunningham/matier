@@ -115,14 +115,14 @@ Add the client to your dependencies:
 
 ```toml
 [dependencies]
-matier = "0.3"
+matier = "0.4"
 http = "1"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 The client pulls in its internal Matier crates automatically. For OpenTelemetry instrumentation, also add
-`matier-otel = "0.3"`; otherwise it is not included.
+`matier-otel = "0.4"`; otherwise it is not included.
 
 ```rust
 use http_body_util::BodyExt;
@@ -199,7 +199,7 @@ rustls feature; these are not in the active client or workspace build trees (`ca
 
 `matier_fetch` plugs Matier into Microsoft's [fetch](https://github.com/microsoft/oxidizer) as its transport
 handler. fetch keeps its pipeline (retries, hedging, circuit breaker, timeouts, telemetry), and Matier sends
-the requests over HTTP/1.1 or HTTP/2, plain or TLS. Add `matier_fetch = "0.3"` alongside `matier`:
+the requests over HTTP/1.1 or HTTP/2, plain or TLS. Add `matier_fetch = "0.4"` alongside `matier`:
 
 ```rust
 let client = matier_fetch::builder(matier::Client::new()).build();
